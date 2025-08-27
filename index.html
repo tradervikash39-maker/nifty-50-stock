@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Nifty50 Screener — Free</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-900">
+  <div class="max-w-6xl mx-auto p-6">
+    <header class="flex items-center justify-between mb-6">
+      <h1 class="text-2xl font-bold">🔎 Nifty50 Stock Selector (Free)</h1>
+      <div class="text-sm text-slate-600">Auto-refresh every <span id="refreshSec">30</span>s</div>
+    </header>
+
+    <!-- Controls -->
+    <div class="grid md:grid-cols-3 gap-3 mb-4">
+      <input id="search" type="text" placeholder="Search by symbol or name..." class="p-2 border rounded" />
+      <select id="filter" class="p-2 border rounded">
+        <option value="all">All</option>
+        <option value="gainers">Gainers (+)</option>
+        <option value="losers">Losers (-)</option>
+      </select>
+      <div class="flex gap-2">
+        <button id="refreshBtn" class="px-3 py-2 bg-blue-600 text-white rounded">Refresh Now</button>
+        <button id="exportCsv" class="px-3 py-2 border rounded">Export CSV</button>
+        <button id="editSymbols" class="px-3 py-2 border rounded">Edit Symbols</button>
+      </div>
+    </div>
+
+    <!-- Table -->
+    <div class="overflow-x-auto bg-white rounded shadow">
+      <table class="w-full text-sm">
+        <thead class="bg-slate-100 sticky top-0">
+          <tr>
+            <th class="p-3 text-left cursor-pointer" data-col="symbol">Symbol ⬍</th>
+            <th class="p-3 text-left">Name</th>
+            <th class="p-3 text-right cursor-pointer" data-col="price">Price ⬍</th>
+            <th class="p-3 text-right cursor-pointer" data-col="chg">Change ⬍</th>
+            <th class="p-3 text-right cursor-pointer" data-col="chgPct">Change % ⬍</th>
+          </tr>
+        </thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+
+    <footer class="mt-4 text-xs text-slate-500">
+      Tip: If live prices don't load because of CORS, click "Edit Symbols" and paste a smaller set of symbols or host this page on GitHub Pages/Netlify.  
+      You can update the `symbols` list inside the file to any tickers (use Yahoo format: RELIANCE.NS, TCS.NS, INFY.NS ...).
+    </footer>
+  </div>
+
+<script>
+/*
+  Nifty50 Screener (client-side)
+  - Uses Yahoo Finance quote endpoint
+  - Fallback via allorigins proxy if direct CORS blocked
+  - Edit `symbols` array below to add/remove stocks
+*/
+
+// ====== Put your symbol list here (Yahoo format: <SYMBOL>.NS ) ======
+let symbols = [
+  "RELIANCE.NS","TCS.NS","INFY.NS","HDFCBANK.NS","ICICIBANK.NS","HDFC.NS","KOTAKBANK.NS","LT.NS","AXISBANK.NS","SBIN.NS",
+  "ITC.NS","HINDUNILVR.NS","BHARTIARTL.NS","BAJFINANCE.NS","BAJAJ-AUTO.NS","HCLTECH.NS","WIPRO.NS","SUNPHARMA.NS","DRREDDY.NS","DIVISLAB.NS",
+  "MARUTI.NS","M&M.NS","TITAN.NS","NESTLEIND.NS","BRITANNIA.NS","ULTRACEMCO.NS","JSWSTEEL.NS","TATASTEEL.NS","TATAMOTORS.NS","EICHERMOT.NS",
+  "GRASIM.NS","INDUSINDBK.NS","ONGC.NS","POWERGRID.NS","NTPC.NS","BPCL.NS","COALINDIA.NS","HDFCLIFE.NS","SBILIFE.NS","ADANIPORTS.NS",
+  "ADANIENT.NS","BAJAJFINSV.NS","BHARATFORG.NS","HINDALCO.NS","CIPLA.NS","TATACONSUM.NS","JSWENERGY.NS","BRITANNIA.NS","SRF.NS","APOLLOHOSP.NS"
+];
+// (If you want the exact official current Nifty50 list, I can add it for you — tell me and I'll fetch & paste.)
+
+const tbody = document.getElementById('tbody');
+const searchInput = document.getElementById('search');
+const filterSelect = document.getElementById('filter');
+const refreshBtn = document.getElementById('refreshBtn');
+const exportBtn = document.getElementById('exportCsv');
+const editBtn = document.getElementById('editSymbols');
+const refreshSecEl = document.getElementById('refreshSec');
+
+let allData = [];
+let sortState = { col: null, asc: true };
+let refreshInterval = 30; // seconds
+let timer;
+
+// Build the Yahoo query url for symbols array (max ~50 per request)
+function yahooUrl(symList) {
+  const s = encodeURIComponent(symList.join(','));
+  return `https://query1.finance.yahoo.com/v7/finance/quote?symbols=${s}`;
+}
+
+// Try direct fetch; if fails (CORS), fallback to allorigins proxy.
+async function fetchQuotes(symList) {
+  const url = yahooUrl(symList);
+  try {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error('Direct fetch failed');
+    const j = await r.json();
+    return j;
+  } catch (e) {
+    // Fallback via allorigins (may be slower) - encode original url
+    const prox = 'https://api.allorigins.win/raw?url=' + encodeURIComponent(url);
+    const r2 = await fetch(prox);
+    if (!r2.ok) throw new Error('Proxy fetch failed');
+    return await r2.json();
+  }
+}
+
+function formatNumber(n) {
+  if (n === null || n === undefined) return '-';
+  return Number(n).toLocaleString('en-IN', {maximumFractionDigits: 2});
+}
+
+function renderTable(data) {
+  allData = data;
+  const q = searchInput.value.trim().toUpperCase();
+  let filtered = data.filter(d => {
+    const txt = (d.symbol + ' ' + (d.longName || '')).toUpperCase();
+    if (!txt.includes(q)) return false;
+    if (filterSelect.value === 'gainers') return d.regularMarketChange >= 0;
+    if (filterSelect.value === 'losers') return d.regularMarketChange < 0;
+    return true;
+  });
+
+  // sort
+  if (sortState.col) {
+    filtered.sort((a,b) => {
+      let A = a[sortState.col] ?? 0;
+      let B = b[sortState.col] ?? 0;
+      if (typeof A === 'string') A = A.toUpperCase();
+      if (typeof B === 'string') B = B.toUpperCase();
+      if (A < B) return sortState.asc ? -1 : 1;
+      if (A > B) return sortState.asc ? 1 : -1;
+      return 0;
+    });
+  }
+
+  tbody.innerHTML = '';
+  filtered.forEach(d => {
+    const price = d.regularMarketPrice;
+    const chg = d.regularMarketChange;
+    const chgPct = d.regularMarketChangePercent;
+    const tr = document.createElement('tr');
+    tr.className = 'border-b hover:bg-slate-50';
+    tr.innerHTML = `
+      <td class="p-3">${d.symbol.replace('.NS','')}</td>
+      <td class="p-3">${d.longName || '-'}</td>
+      <td class="p-3 text-right font-medium">${price ? '₹' + formatNumber(price) : '-'}</td>
+      <td class="p-3 text-right font-medium ${chg >=0 ? 'text-emerald-600' : 'text-red-600'}">${chg ? formatNumber(chg) : '-'}</td>
+      <td class="p-3 text-right font-medium ${chgPct >=0 ? 'text-emerald-600' : 'text-red-600'}">${chgPct ? formatNumber(chgPct) + '%' : '-'}</td>
+    `;
+    tbody.appendChild(tr);
+  });
+}
+
+async function updateAll() {
+  // Yahoo endpoint accepts many symbols; split if >50 (we keep below)
+  const chunk = symbols.slice(0, 50); // keep under safe limit
+  try {
+    const res = await fetchQuotes(chunk);
+    const quotes = (res && res.quoteResponse && res.quoteResponse.result) ? res.quoteResponse.result : [];
+    // Map to desired fields
+    const mapped = chunk.map(s => {
+      const q = quotes.find(x => x.symbol === s) || {};
+      return {
+        symbol: s,
+        longName: q.longName || q.shortName || '',
+        regularMarketPrice: q.regularMarketPrice,
+        regularMarketChange: q.regularMarketChange,
+        regularMarketChangePercent: q.regularMarketChangePercent
+      };
+    });
+    renderTable(mapped);
+  } catch (err) {
+    console.error('Fetch error', err);
+    tbody.innerHTML = `<tr><td class="p-3 text-red-600" colspan="5">Failed to load live prices. Try hosting this file on GitHub Pages / Netlify or check network. Error: ${err.message}</td></tr>`;
+  }
+}
+
+// Sorting handler (clickable headers)
+document.querySelectorAll('th[data-col]').forEach(th => {
+  th.addEventListener('click', () => {
+    const col = th.dataset.col;
+    if (sortState.col === col) sortState.asc = !sortState.asc;
+    else { sortState.col = col; sortState.asc = true; }
+    renderTable(allData);
+  });
+});
+
+// controls
+searchInput.addEventListener('input', () => renderTable(allData));
+filterSelect.addEventListener('change', () => renderTable(allData));
+refreshBtn.addEventListener('click', () => { updateAll(); resetTimer(); });
+exportBtn.addEventListener('click', () => {
+  const rows = [['symbol','name','price','change','change_pct']];
+  allData.forEach(d => rows.push([d.symbol, d.longName||'', d.regularMarketPrice||'', d.regularMarketChange||'', d.regularMarketChangePercent||'']));
+  const csv = rows.map(r => r.map(c => `"${String(c).replace(/"/g,'""')}"`).join(',')).join('\n');
+  const blob = new Blob([csv], {type:'text/csv'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = 'nifty_screener.csv';
+  document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(url);
+});
+
+// Edit symbols
+editBtn.addEventListener('click', () => {
+  const newList = prompt('Edit symbols (comma separated, use Yahoo format e.g. RELIANCE.NS,TCS.NS):', symbols.join(','));
+  if (newList !== null) {
+    symbols = newList.split(',').map(s => s.trim()).filter(Boolean);
+    updateAll();
+    resetTimer();
+  }
+});
+
+// Auto-refresh timer
+function resetTimer() {
+  if (timer) clearInterval(timer);
+  let sec = refreshInterval;
+  refreshSecEl.textContent = sec;
+  timer = setInterval(() => {
+    sec--;
+    refreshSecEl.textContent = sec;
+    if (sec <= 0) {
+      updateAll();
+      sec = refreshInterval;
+      refreshSecEl.textContent = sec;
+    }
+  }, 1000);
+}
+
+// initial load
+updateAll();
+resetTimer();
+
+</script>
+</body>
+</html>
